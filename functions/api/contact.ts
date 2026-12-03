@@ -3,9 +3,11 @@ export interface ContactEnv {
   CONTACT_FROM?: string;
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
+  SITE_CONTACT_API_TOKEN?: string;
 }
 type Context = { request: Request; env: ContactEnv };
 const recipient = "comercial@hawksbi.com.br";
+const cockpitLeads = "https://cockpit.hawksbi.com.br/api/integrations/site-contact/v1/leads";
 const topics = new Set(["", "Software sob medida", "Automação", "Visto", "Agendo", "Outro assunto"]);
 const limit = 20000;
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
@@ -30,6 +32,21 @@ export async function readBody(request: Request) {
   let offset = 0;
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+type ContactLead = { submissionId: string; name: string; email: string; topic: string; message: string };
+// Creates the lead in Prospecção. Optional until the token is configured; failures never block the e-mail.
+async function createLead(requestFetch: typeof fetch, env: ContactEnv, lead: ContactLead): Promise<number | null> {
+  if (!env.SITE_CONTACT_API_TOKEN?.trim()) return null;
+  try {
+    const response = await requestFetch(cockpitLeads, {
+      method: "POST", headers: { Authorization: `Bearer ${env.SITE_CONTACT_API_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify(lead), signal: AbortSignal.timeout(8000), redirect: "manual",
+    });
+    if (!response.ok) { console.warn("Cockpit lead rejected", response.status); return null; }
+    const { leadId } = await response.json() as { leadId?: unknown };
+    return Number.isSafeInteger(leadId) && (leadId as number) > 0 ? leadId as number : null;
+  } catch { console.warn("Cockpit lead unavailable"); return null; }
 }
 
 export async function handleContact({ request, env }: Context, requestFetch: typeof fetch = fetch): Promise<Response> {
@@ -58,18 +75,25 @@ export async function handleContact({ request, env }: Context, requestFetch: typ
     if (!verification.ok) return fail(503, "verification_unavailable");
     const challenge = await verification.json() as { success?: boolean; hostname?: string; action?: string };
     if (!challenge.success || challenge.hostname !== url.hostname || challenge.action !== "contact") return fail(403, "verification");
+    const leadId = await createLead(requestFetch, env, { submissionId, name: name.trim(), email: email.trim(), topic, message: message.trim() });
     // Destination and sender are server-owned. User input never chooses recipients or headers.
-    const delivery = await requestFetch("https://api.resend.com/emails", {
-      method: "POST", headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json", "Idempotency-Key": `hawks-contact/${submissionId}` },
-      body: JSON.stringify({
-        from: env.CONTACT_FROM, to: [recipient], reply_to: email.trim(),
-        subject: `Novo contato pelo site Hawks: ${topic || "Projeto"}`,
-        text: `Nova mensagem pelo site Hawks BI\n\nNome: ${name.trim()}\nE-mail: ${email.trim()}\nAssunto: ${topic || "Ainda estou definindo"}\n\n${message.trim()}`,
-      }), signal: AbortSignal.timeout(12000),
-    });
-    if (!delivery.ok) return fail(delivery.status === 429 ? 429 : 502, "delivery_unavailable");
-    const result = await delivery.json() as { id?: string };
-    return typeof result.id === "string" && result.id ? json({ ok: true }) : fail(502, "delivery_unavailable");
+    let status = 0, delivered = false; // 0 = provider unreachable
+    try {
+      const delivery = await requestFetch("https://api.resend.com/emails", {
+        method: "POST", headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json", "Idempotency-Key": `hawks-contact/${submissionId}` },
+        body: JSON.stringify({
+          from: env.CONTACT_FROM, to: [recipient], reply_to: email.trim(),
+          subject: `Novo contato pelo site Hawks: ${topic || "Projeto"}`,
+          text: `Nova mensagem pelo site Hawks BI\n\nNome: ${name.trim()}\nE-mail: ${email.trim()}\nAssunto: ${topic || "Ainda estou definindo"}\n${leadId ? `Lead criado no Cockpit: #${leadId}, etapa Prospecção.` : "Lead no Cockpit: não foi criado automaticamente. Cadastre manualmente."}\n\n${message.trim()}`,
+        }), signal: AbortSignal.timeout(12000),
+      });
+      status = delivery.status;
+      if (delivery.ok) { const result = await delivery.json() as { id?: string }; delivered = typeof result.id === "string" && !!result.id; }
+    } catch { console.warn("Contact e-mail unavailable"); }
+    // The lead in the funnel already records the contact, so a mail outage alone does not lose it.
+    if (delivered || leadId) return json({ ok: true });
+    if (!status) return fail(503, "temporarily_unavailable");
+    return fail(status === 429 ? 429 : 502, "delivery_unavailable");
   } catch { return fail(503, "temporarily_unavailable"); }
 }
 export const onRequest = (context: Context) => handleContact(context);
