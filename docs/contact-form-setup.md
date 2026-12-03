@@ -17,6 +17,10 @@ Run `npm run check:contact`, `npm run build`, `npm run check:seo` and a Cloudfla
 
 Current configuration (2026-10-09): Resend selected and authorized by the owner. The key has Sending access restricted to `contato.hawksbi.com.br`. All four production variables are stored in Cloudflare Pages project `hawks-bi`; the API key and Turnstile secret are not in source control. The managed Turnstile widget allows `hawksbi.com.br`. Tracking and receiving through Resend are disabled. Deployment and real form delivery must be confirmed separately; successful automated tests do not demonstrate inbox receipt.
 
+## Lead in the Cockpit funnel
+
+When `SITE_CONTACT_API_TOKEN` is set (secret, 32+ characters, same value as the Cockpit runtime variable), each verified contact also creates a lead in **Prospecção** through `POST https://cockpit.hawksbi.com.br/api/integrations/site-contact/v1/leads`. The call is server-to-server, idempotent by `submissionId`, and rejects redirects. The e-mail still goes to the commercial inbox and says whether the lead was created. A Cockpit failure never blocks the e-mail, and a mail failure does not fail the visitor once the lead exists. Without the variable the form keeps the e-mail-only behaviour, so the Cockpit can be deployed first.
+
 ## Visto demonstration booking
 
 `/api/visto-demo` uses the same four bindings and the same commercial recipient. It also requires the dedicated secret `VISTO_DEMO_API_TOKEN` shared with the Cockpit integration, stored separately on both servers. CORS permits only `https://visto.hawksbi.com.br`. The widget must return the Visto hostname and action `visto-demo`.

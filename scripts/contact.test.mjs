@@ -179,3 +179,43 @@ test('Visto does not confirm or notify on contention or an uncertain Cockpit res
     assert.equal(calls, 2);
   }
 });
+
+const leadEnv = { ...env, SITE_CONTACT_API_TOKEN: 'synthetic-site-contact-token-123456789' };
+const cockpitLeads = 'https://cockpit.hawksbi.com.br/api/integrations/site-contact/v1/leads';
+test('contact creates the Cockpit lead server-side and mentions it in the e-mail', async () => {
+  const calls = [];
+  const response = await handleContact({ request: req(), env: leadEnv }, async (url, options) => {
+    calls.push({ url, ...options });
+    if (calls.length === 1) return challenge();
+    if (url === cockpitLeads) return Response.json({ leadId: 42 }, { status: 201 });
+    return Response.json({ id: 'email-receipt' });
+  });
+  assert.equal(response.status, 200);
+  assert.equal(calls[1].url, cockpitLeads);
+  assert.equal(calls[1].headers.Authorization, `Bearer ${leadEnv.SITE_CONTACT_API_TOKEN}`);
+  assert.equal(calls[1].redirect, 'manual');
+  assert.equal(calls[1].headers.Origin, undefined);
+  assert.deepEqual(JSON.parse(calls[1].body), { submissionId: fields.submissionId, name: fields.name, email: fields.email, topic: fields.topic, message: fields.message });
+  assert.match(JSON.parse(calls[2].body).text, /Lead criado no Cockpit: #42/);
+});
+test('Cockpit outage still sends the e-mail and flags manual registration', async () => {
+  for (const cockpit of [() => Response.json({ error: { code: 'lead_unavailable' } }, { status: 503 }), () => { throw new Error('network'); }]) {
+    const calls = [];
+    const response = await handleContact({ request: req(), env: leadEnv }, async (url, options) => {
+      calls.push({ url, ...options });
+      if (calls.length === 1) return challenge();
+      if (url === cockpitLeads) return cockpit();
+      return Response.json({ id: 'email-receipt' });
+    });
+    assert.equal(response.status, 200);
+    assert.match(JSON.parse(calls[2].body).text, /não foi criado automaticamente/);
+  }
+});
+test('e-mail outage still succeeds once the lead exists', async () => {
+  const response = await handleContact({ request: req(), env: leadEnv }, async url => {
+    if (url === cockpitLeads) return Response.json({ leadId: 7 }, { status: 201 });
+    if (String(url).includes('turnstile')) return challenge();
+    throw new Error('network');
+  });
+  assert.equal(response.status, 200);
+});
